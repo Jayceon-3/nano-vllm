@@ -5,14 +5,19 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import fmean
-from typing import Callable
+from typing import Callable, Literal
 
 import numpy as np
 
 from nanovllm import LLM, SamplingParams
 from nanovllm.engine.llm_engine import StepTrace
 from benchmarks.trace import StepRecord, analyze_longest_itls
-from benchmarks.workloads import RequestSpec, generate_long_prefill_requests, generate_random_requests
+from benchmarks.workloads import (
+    RequestSpec,
+    generate_fixed_requests,
+    generate_long_prefill_requests,
+    generate_random_requests,
+)
 
 
 @dataclass
@@ -54,6 +59,8 @@ def run_benchmark(
     llm: LLM,
     request_list: list[RequestSpec],
     on_step: Callable[[StepRecord], None] | None = None,
+    *,
+    scheduler: Literal["baseline", "sarathi"] = "sarathi",
 ) -> tuple[list[RequestResult], float]:
     """Run a workload sorted by arrival time, returning results in completion order.
 
@@ -69,6 +76,7 @@ def run_benchmark(
     pending_requests: dict[int, tuple[RequestSpec, float]] = {}
     token_times: dict[int, list[float]] = {}
     results = []
+    step = llm.step if scheduler == "baseline" else llm.sarathi_step
     start_time = time.perf_counter()
     step_id = 0
 
@@ -114,7 +122,7 @@ def run_benchmark(
                     time.sleep(wait_time)
             continue
 
-        outputs, _ = llm.sarathi_step(
+        outputs, _ = step(
             on_token=record_token,
             on_step=record_step if on_step is not None else None,
         )
@@ -172,16 +180,26 @@ def write_json(path: Path, payload: dict):
 
 
 def main():
+    max_model_len = 4096
     parser = argparse.ArgumentParser(
-        description="Benchmark random arrivals, all-at-once arrivals, or a long prefill during decode.",
+        description="Benchmark online arrivals, fixed batches, or a long prefill during decode.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
         "--arrival-pattern",
-        choices=("random", "all-at-once", "long-prefill"),
+        choices=("random", "all-at-once", "long-prefill", "fixed"),
         default="random",
         help="Request arrival pattern.",
     )
+    parser.add_argument("--scheduler", choices=("baseline", "sarathi"), default="sarathi")
+    parser.add_argument(
+        "--batch-size", type=int,
+        help="Maximum requests per step and request count for fixed (default: 80 for fixed, 512 otherwise).",
+    )
+    parser.add_argument("--chunk-size", type=int, default=2048, help="SARATHI prefill chunk size in tokens.")
+    parser.add_argument("--max-num-batched-tokens", type=int, default=16384, help="Maximum input tokens per step.")
+    parser.add_argument("--input-len", type=int, help="Exact prompt length for fixed.")
+    parser.add_argument("--output-len", type=int, help="Exact output length for fixed.")
     parser.add_argument("--num-seqs", type=int, default=256)
     parser.add_argument("--max-input-len", type=int, default=1024)
     parser.add_argument("--max-output-len", type=int, default=1024)
@@ -203,6 +221,19 @@ def main():
     args = parser.parse_args()
     if args.top_itls < 0:
         parser.error("--top-itls must be >= 0")
+    if args.batch_size is None:
+        args.batch_size = 80 if args.arrival_pattern == "fixed" else 512
+    if args.batch_size <= 0 or args.chunk_size <= 0 or args.max_num_batched_tokens <= 0:
+        parser.error("--batch-size, --chunk-size, and --max-num-batched-tokens must be positive")
+    if args.arrival_pattern == "fixed":
+        if args.input_len is None or args.output_len is None:
+            parser.error("fixed requires --input-len and --output-len")
+        if args.input_len <= 0 or args.output_len <= 0:
+            parser.error("--input-len and --output-len must be positive")
+        if args.input_len + args.output_len > max_model_len:
+            parser.error(f"--input-len + --output-len must be <= {max_model_len}")
+    elif args.input_len is not None or args.output_len is not None:
+        parser.error("--input-len and --output-len require --arrival-pattern fixed")
 
     default_summary_output = Path("results") / f"{args.arrival_pattern}.summary.json"
     summary_output = getattr(args, "summary_output", default_summary_output).expanduser()
@@ -210,7 +241,15 @@ def main():
     if trace_output is not None and summary_output.resolve() == trace_output.resolve():
         parser.error("--summary-output and --trace-output must point to different files")
 
-    if args.arrival_pattern == "long-prefill":
+    if args.arrival_pattern == "fixed":
+        request_list = generate_fixed_requests(args.batch_size, args.input_len, args.output_len, seed=args.seed)
+        workload_configuration = {
+            "num_seqs": len(request_list),
+            "input_len": args.input_len,
+            "output_len": args.output_len,
+            "prefill_decode_ratio": args.input_len / args.output_len,
+        }
+    elif args.arrival_pattern == "long-prefill":
         try:
             request_list = generate_long_prefill_requests(args.long_prefill_delay_ms, seed=args.seed)
         except ValueError as error:
@@ -244,7 +283,14 @@ def main():
         }
 
     path = os.path.expanduser(args.model)
-    llm = LLM(path, enforce_eager=False, max_model_len=4096)
+    llm = LLM(
+        path,
+        enforce_eager=False,
+        max_model_len=max_model_len,
+        max_num_seqs=args.batch_size,
+        chunk_prefill_size=args.chunk_size,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+    )
     llm.generate(["Benchmark: "], SamplingParams())
     if args.arrival_pattern == "long-prefill":
         # Warm up the two-request decode batch using unrelated prompts.
@@ -255,6 +301,7 @@ def main():
         llm,
         request_list,
         on_step=step_records.append if trace_output is not None else None,
+        scheduler=args.scheduler,
     )
     total_tokens = sum(result.output_tokens for result in results)
     throughput = total_tokens / elapsed_time if elapsed_time > 0 else 0.0
@@ -268,6 +315,10 @@ def main():
     summary = {
         "configuration": {
             "arrival_pattern": args.arrival_pattern,
+            "scheduler": args.scheduler,
+            "batch_size": args.batch_size,
+            "chunk_size": args.chunk_size,
+            "max_num_batched_tokens": args.max_num_batched_tokens,
             "seed": args.seed,
             "model": path,
             "summary_output": str(summary_output),
@@ -300,7 +351,7 @@ def main():
         })
 
     print(
-        f"{args.arrival_pattern} (seed={args.seed}) | Requests: {len(results)}/{len(request_list)} | "
+        f"{args.arrival_pattern} ({args.scheduler}, seed={args.seed}) | Requests: {len(results)}/{len(request_list)} | "
         f"Output: {throughput:.2f} tok/s"
     )
     print_latency_summary("TTFT", latency_ms["ttft"])

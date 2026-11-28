@@ -77,6 +77,28 @@ def generate_long_prefill_requests(delay_ms: float, seed: int = 0) -> list[Reque
     ]
 
 
+def generate_fixed_requests(
+    num_seqs: int,
+    input_len: int,
+    output_len: int,
+    seed: int = 0,
+) -> list[RequestSpec]:
+    """Generate one simultaneous batch with fixed prompt and output lengths."""
+    if num_seqs <= 0 or input_len <= 0 or output_len <= 0:
+        raise ValueError("num_seqs, input_len, and output_len must be positive")
+
+    rng = Random(seed)
+    return [
+        RequestSpec(
+            request_id=request_id,
+            arrival_time=0.0,
+            prompt_token_ids=[rng.randint(0, 10000) for _ in range(input_len)],
+            sampling_params=SamplingParams(temperature=0.6, ignore_eos=True, max_tokens=output_len),
+        )
+        for request_id in range(num_seqs)
+    ]
+
+
 def generate_different_len_requests(
     input_lengths: list[int],
     seed: int = 0,
