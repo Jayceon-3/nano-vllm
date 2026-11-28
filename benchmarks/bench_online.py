@@ -114,7 +114,7 @@ def run_benchmark(
                     time.sleep(wait_time)
             continue
 
-        outputs, _ = llm.step(
+        outputs, _ = llm.sarathi_step(
             on_token=record_token,
             on_step=record_step if on_step is not None else None,
         )

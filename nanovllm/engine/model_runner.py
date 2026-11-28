@@ -3,12 +3,13 @@ import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
+from dataclasses import replace
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
-from nanovllm.utils.context import set_context, get_context, reset_context
+from nanovllm.utils.context import set_context, get_context, reset_context, Context
 from nanovllm.utils.loader import load_model
 
 
@@ -136,7 +137,7 @@ class ModelRunner:
         max_seqlen_q = 0
         max_seqlen_k = 0
         slot_mapping = []
-        block_tables = None
+        prefill_block_tables = None
         for seq in seqs:
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
@@ -162,14 +163,14 @@ class ModelRunner:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
-            block_tables = self.prepare_block_tables(seqs)
+            prefill_block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
-        return input_ids, positions
+        ctx = Context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, prefill_block_tables, None, input_ids.numel())
+        return input_ids, positions, ctx
 
     def prepare_decode(self, seqs: list[Sequence]):
         input_ids = []
@@ -185,9 +186,27 @@ class ModelRunner:
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
-        return input_ids, positions
+        decode_block_tables = self.prepare_block_tables(seqs)
+        ctx = Context(False, slot_mapping=slot_mapping, context_lens=context_lens, decode_block_tables=decode_block_tables)
+        return input_ids, positions, ctx
+
+    def prepare_batch(self, prefill_seqs: list[Sequence], decode_seqs: list[Sequence]):
+        if not prefill_seqs:
+          return self.prepare_decode(decode_seqs)
+        if not decode_seqs:
+          return self.prepare_prefill(prefill_seqs)
+
+        p_ids, p_pos, p_ctx = self.prepare_prefill(prefill_seqs)
+        d_ids, d_pos, d_ctx = self.prepare_decode(decode_seqs)
+
+        ctx = replace(
+          p_ctx,
+          slot_mapping=torch.cat([p_ctx.slot_mapping, d_ctx.slot_mapping]),
+          context_lens=d_ctx.context_lens,
+          decode_block_tables=d_ctx.decode_block_tables,
+        )
+
+        return torch.cat([p_ids, d_ids]), torch.cat([p_pos, d_pos]), ctx
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
@@ -209,14 +228,30 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            # graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            decode_block_tables = context.decode_block_tables
+            graph_vars["block_tables"][:bs, :decode_block_tables.size(1)].copy_(
+                decode_block_tables
+            )
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-        logits = self.run_model(input_ids, positions, is_prefill)
+        if is_prefill:
+            return self.sarathi_run(seqs, [])
+        return self.sarathi_run([], seqs)
+        # input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        # temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        # logits = self.run_model(input_ids, positions, is_prefill)
+        # token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        # reset_context()
+        # return token_ids
+
+    def sarathi_run(self, prefill_seqs: list[Sequence], decode_seqs: list[Sequence]) -> list[int]:
+        input_ids, positions, ctx = self.prepare_batch(prefill_seqs, decode_seqs)
+        set_context(ctx)
+        temperatures = self.prepare_sample(prefill_seqs + decode_seqs) if self.rank == 0 else None
+        logits = self.run_model(input_ids, positions, ctx.is_prefill)
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
@@ -239,7 +274,11 @@ class ModelRunner:
 
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
-            set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
+            set_context(Context(
+                slot_mapping=slot_mapping[:bs],
+                context_lens=context_lens[:bs],
+                decode_block_tables=block_tables[:bs],
+            ))
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
             with torch.cuda.graph(graph, self.graph_pool):
                 outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture

@@ -56,20 +56,53 @@ class Attention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
 
+    # def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    #     context = get_context()
+    #     k_cache, v_cache = self.k_cache, self.v_cache
+    #     if k_cache.numel() and v_cache.numel():
+    #         store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+    #     if context.is_prefill:
+    #         if context.block_tables is not None:    # prefix cache
+    #             k, v = k_cache, v_cache
+    #         o = flash_attn_varlen_func(q, k, v,
+    #                                    max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
+    #                                    max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
+    #                                    softmax_scale=self.scale, causal=True, block_table=context.block_tables)
+    #     else:    # decode
+    #         o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
+    #                                     cache_seqlens=context.context_lens, block_table=context.block_tables,
+    #                                     softmax_scale=self.scale, causal=True)
+    #     return o
+
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
-        if context.is_prefill:
-            if context.block_tables is not None:    # prefix cache
-                k, v = k_cache, v_cache
-            o = flash_attn_varlen_func(q, k, v,
-                                       max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
-                                       max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
-                                       softmax_scale=self.scale, causal=True, block_table=context.block_tables)
-        else:    # decode
-            o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
-                                        softmax_scale=self.scale, causal=True)
-        return o
+        p = context.prefill_num_tokens
+        if p:
+            prefill_table = context.prefill_block_tables
+            prefill_k, prefill_v = (
+                (k_cache, v_cache) if prefill_table is not None else (k[:p], v[:p])
+            )
+            prefill_out = flash_attn_varlen_func(
+                q[:p], prefill_k, prefill_v,
+                max_seqlen_q=context.max_seqlen_q,
+                cu_seqlens_q=context.cu_seqlens_q,
+                max_seqlen_k=context.max_seqlen_k,
+                cu_seqlens_k=context.cu_seqlens_k,
+                softmax_scale=self.scale,
+                causal=True,
+                block_table=prefill_table,
+            )
+            if p == q.size(0):
+                return prefill_out
+        # decode
+        decode_out = flash_attn_with_kvcache(
+            q[p:].unsqueeze(1), k_cache, v_cache,
+            cache_seqlens=context.context_lens,
+            block_table=context.decode_block_tables,
+            softmax_scale=self.scale,
+            causal=True,
+        ).squeeze(1)
+        return torch.cat([prefill_out, decode_out], dim = 0) if p else decode_out

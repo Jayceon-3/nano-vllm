@@ -75,11 +75,13 @@ class Scheduler:
         return scheduled_seqs, False
 
     def sarathi_schedule(self, on_preempt: Callable[[int], None] | None = None) -> tuple[list[Sequence], bool]:
-        scheduled_seqs = []
+        prefill_seqs = []
+        decode_seqs = []
+        completed_prefill = None
         num_batched_tokens = 0
-
+        is_prefill = False
         # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        while self.waiting and len(prefill_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
@@ -91,26 +93,22 @@ class Scheduler:
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            # if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
-            #     break
 
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
             seq.num_scheduled_tokens = min(num_tokens, self.chunk_prefill_size, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
-                seq.status = SequenceStatus.RUNNING
-                self.waiting.popleft()
-                self.running.append(seq)
-            scheduled_seqs.append(seq)
-
+                completed_prefill = self.waiting.popleft()
+            prefill_seqs.append(seq)
+            is_prefill = True
             break
 
-        if scheduled_seqs:
-            return scheduled_seqs, True
-
         # decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
+        while self.running and len(decode_seqs) + len(prefill_seqs) < self.max_num_seqs:
+            remaining = self.max_num_batched_tokens - num_batched_tokens
+            if remaining == 0:
+                break
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
                 if self.running:
@@ -120,12 +118,22 @@ class Scheduler:
                     break
             else:
                 seq.num_scheduled_tokens = 1
+                num_batched_tokens += seq.num_scheduled_tokens
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs, False
+                decode_seqs.append(seq)
+
+        assert prefill_seqs or decode_seqs
+        self.running.extendleft(reversed(decode_seqs))
+        if completed_prefill is not None:
+            completed_prefill.status = SequenceStatus.RUNNING
+            self.running.append(completed_prefill)
+        elif prefill_seqs and self.waiting[0] is not prefill_seqs[0]:
+          pending_prefill = prefill_seqs[0]
+          self.waiting.remove(pending_prefill)
+          self.waiting.appendleft(pending_prefill)
+
+        return prefill_seqs, decode_seqs, is_prefill
 
 
 
