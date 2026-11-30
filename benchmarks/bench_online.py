@@ -61,6 +61,8 @@ def run_benchmark(
     on_step: Callable[[StepRecord], None] | None = None,
     *,
     scheduler: Literal["baseline", "sarathi"] = "sarathi",
+    max_inflight: int | None = None,
+    warmup_requests: int = 0,
 ) -> tuple[list[RequestResult], float]:
     """Run a workload sorted by arrival time, returning results in completion order.
 
@@ -68,7 +70,11 @@ def run_benchmark(
     includes idle waits and ends when the last request completes.
     Token timestamps are observed on the CPU after each batch is postprocessed.
     TTFT and end-to-end latency include the delay from planned arrival to submission.
+    With max_inflight set, requests are issued when a slot is available. Step
+    records mark the window after warmup and while unsubmitted requests remain.
     """
+    if max_inflight is not None and (max_inflight <= 0 or warmup_requests < 0):
+        raise ValueError("max_inflight must be positive and warmup_requests must be nonnegative")
     if not request_list:
         return [], 0.0
 
@@ -102,12 +108,18 @@ def run_benchmark(
                 ),
                 prefill_tokens=trace.prefill_tokens,
                 decode_tokens=trace.decode_tokens,
+                in_steady_window=(
+                    max_inflight is not None
+                    and len(results) >= warmup_requests
+                    and next_request_idx < len(request_list)
+                ),
             ))
 
     while next_request_idx < len(request_list) or not llm.is_finished():
         while (
             next_request_idx < len(request_list)
             and request_list[next_request_idx].arrival_time <= time.perf_counter() - start_time
+            and (max_inflight is None or len(pending_requests) < max_inflight)
         ):
             request = request_list[next_request_idx]
             submitted_time = time.perf_counter() - start_time
@@ -137,7 +149,7 @@ def run_benchmark(
             results.append(RequestResult(
                 request_id=request.request_id,
                 seq_id=seq_id,
-                arrival_time=request.arrival_time,
+                arrival_time=request.arrival_time if max_inflight is None else submitted_time,
                 submitted_time=submitted_time,
                 completed_time=request_token_times[-1],
                 output_tokens=len(token_ids),
@@ -163,6 +175,31 @@ def summarize_latency(values: list[float]) -> dict[str, float | int | None]:
     }
 
 
+def summarize_steady_state(steps: list[StepRecord]) -> dict:
+    window = [step for step in steps if step.in_steady_window]
+    if not window:
+        raise ValueError("no steady-state steps recorded; increase --num-seqs")
+    elapsed = window[-1].end_time - window[0].start_time
+    prefill_tokens = sum(step.prefill_tokens for step in window)
+    decode_tokens = sum(step.decode_tokens for step in window)
+    mixed = [step for step in window if step.prefill_tokens and step.decode_tokens]
+    piggybacked = sum(step.decode_tokens for step in mixed)
+    return {
+        "first_step_id": window[0].step_id,
+        "last_step_id": window[-1].step_id,
+        "steps": len(window),
+        "elapsed_time": elapsed,
+        "prefill_tokens": prefill_tokens,
+        "decode_tokens": decode_tokens,
+        "total_tokens_per_second": (prefill_tokens + decode_tokens) / elapsed,
+        "mixed_steps": len(mixed),
+        "mixed_decode_tokens": piggybacked,
+        "decode_coverage": piggybacked / decode_tokens if decode_tokens else None,
+        "mean_mixed_decode_batch": piggybacked / len(mixed) if mixed else None,
+        "preemption_count": sum(len(step.preempted_request_ids) for step in window),
+    }
+
+
 def print_latency_summary(name: str, stats: dict[str, float | int | None], *, show_max: bool = False):
     if not stats["samples"]:
         print(f"{name}: N/A (no samples)")
@@ -184,25 +221,26 @@ def write_json(path: Path, payload: dict):
 def main():
     max_model_len = 4096
     parser = argparse.ArgumentParser(
-        description="Benchmark online arrivals, fixed batches, or a long prefill during decode.",
+        description="Benchmark online arrivals, fixed batches, or a steady closed-loop workload.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
         "--arrival-pattern",
-        choices=("random", "all-at-once", "long-prefill", "fixed"),
+        choices=("random", "all-at-once", "long-prefill", "fixed", "steady"),
         default="random",
         help="Request arrival pattern.",
     )
     parser.add_argument("--scheduler", choices=("baseline", "sarathi"), default="sarathi")
     parser.add_argument(
         "--batch-size", type=int,
-        help="Maximum requests per step and request count for fixed (default: 80 for fixed, 512 otherwise).",
+        help="Maximum requests per step. Also the fixed batch size or steady in-flight limit (default: 80 for fixed/steady, 512 otherwise).",
     )
     parser.add_argument("--chunk-size", type=int, default=2048, help="SARATHI prefill chunk size in tokens.")
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384, help="Maximum input tokens per step.")
-    parser.add_argument("--input-len", type=int, help="Exact prompt length for fixed.")
-    parser.add_argument("--output-len", type=int, help="Exact output length for fixed.")
+    parser.add_argument("--input-len", type=int, help="Exact prompt length for fixed or steady.")
+    parser.add_argument("--output-len", type=int, help="Exact output length for fixed or steady.")
     parser.add_argument("--num-seqs", type=int, default=256)
+    parser.add_argument("--warmup-requests", type=int, help="Completions before steady measurement (default: one batch).")
     parser.add_argument("--max-input-len", type=int, default=1024)
     parser.add_argument("--max-output-len", type=int, default=1024)
     parser.add_argument("--time-interval", type=int, default=30, help="Random-arrival window in seconds.")
@@ -221,21 +259,26 @@ def main():
     parser.add_argument("--trace-output", type=Path, help="Enable step tracing and save the observations as JSON.")
     parser.add_argument("--top-itls", type=int, default=0, help="Number of longest token intervals to analyze when tracing.")
     args = parser.parse_args()
+    steady = args.arrival_pattern == "steady"
+    fixed_lengths = args.arrival_pattern in ("fixed", "steady")
     if args.top_itls < 0:
         parser.error("--top-itls must be >= 0")
     if args.batch_size is None:
-        args.batch_size = 80 if args.arrival_pattern == "fixed" else 512
+        args.batch_size = 80 if fixed_lengths else 512
     if args.batch_size <= 0 or args.chunk_size <= 0 or args.max_num_batched_tokens <= 0:
         parser.error("--batch-size, --chunk-size, and --max-num-batched-tokens must be positive")
-    if args.arrival_pattern == "fixed":
+    if fixed_lengths:
         if args.input_len is None or args.output_len is None:
-            parser.error("fixed requires --input-len and --output-len")
+            parser.error(f"{args.arrival_pattern} requires --input-len and --output-len")
         if args.input_len <= 0 or args.output_len <= 0:
             parser.error("--input-len and --output-len must be positive")
         if args.input_len + args.output_len > max_model_len:
             parser.error(f"--input-len + --output-len must be <= {max_model_len}")
     elif args.input_len is not None or args.output_len is not None:
-        parser.error("--input-len and --output-len require --arrival-pattern fixed")
+        parser.error("--input-len and --output-len require --arrival-pattern fixed or steady")
+    warmup_requests = args.batch_size if args.warmup_requests is None else args.warmup_requests
+    if steady and (warmup_requests < 0 or args.num_seqs <= args.batch_size + warmup_requests):
+        parser.error("steady requires nonnegative warmup and --num-seqs > --batch-size + --warmup-requests")
 
     default_summary_output = Path("results") / f"{args.arrival_pattern}.summary.json"
     summary_output = getattr(args, "summary_output", default_summary_output).expanduser()
@@ -243,14 +286,17 @@ def main():
     if trace_output is not None and summary_output.resolve() == trace_output.resolve():
         parser.error("--summary-output and --trace-output must point to different files")
 
-    if args.arrival_pattern == "fixed":
-        request_list = generate_fixed_requests(args.batch_size, args.input_len, args.output_len, seed=args.seed)
+    if fixed_lengths:
+        num_seqs = args.num_seqs if steady else args.batch_size
+        request_list = generate_fixed_requests(num_seqs, args.input_len, args.output_len, seed=args.seed)
         workload_configuration = {
             "num_seqs": len(request_list),
             "input_len": args.input_len,
             "output_len": args.output_len,
             "prefill_decode_ratio": args.input_len / args.output_len,
         }
+        if steady:
+            workload_configuration["warmup_requests"] = warmup_requests
     elif args.arrival_pattern == "long-prefill":
         try:
             request_list = generate_long_prefill_requests(args.long_prefill_delay_ms, seed=args.seed)
@@ -302,8 +348,10 @@ def main():
     results, elapsed_time = run_benchmark(
         llm,
         request_list,
-        on_step=step_records.append if trace_output is not None else None,
+        on_step=step_records.append if steady or trace_output is not None else None,
         scheduler=args.scheduler,
+        max_inflight=args.batch_size if steady else None,
+        warmup_requests=warmup_requests if steady else 0,
     )
     total_tokens = sum(result.output_tokens for result in results)
     throughput = total_tokens / elapsed_time if elapsed_time > 0 else 0.0
@@ -335,6 +383,11 @@ def main():
         "output_tokens_per_second": throughput,
         "latency_ms": latency_ms,
     }
+    if steady:
+        try:
+            summary["steady_state"] = summarize_steady_state(step_records)
+        except ValueError as error:
+            parser.error(str(error))
     write_json(summary_output, summary)
     if trace_output is not None:
         analyses = []

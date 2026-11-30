@@ -18,6 +18,7 @@ class StepRecord:
     preempted_request_ids: tuple[int, ...]
     prefill_tokens: int
     decode_tokens: int
+    in_steady_window: bool
 
     @property
     def duration(self) -> float:
