@@ -100,6 +100,8 @@ def run_benchmark(
                 preempted_request_ids=tuple(
                     pending_requests[seq_id][0].request_id for seq_id in trace.preempted_seq_ids
                 ),
+                prefill_tokens=trace.prefill_tokens,
+                decode_tokens=trace.decode_tokens,
             ))
 
     while next_request_idx < len(request_list) or not llm.is_finished():

@@ -24,6 +24,8 @@ class StepTrace:
     decode_waiting_seq_ids: tuple[int, ...]
     processed_tokens: int
     preempted_seq_ids: tuple[int, ...]
+    prefill_tokens: int
+    decode_tokens: int
 
 
 class LLMEngine:
@@ -100,6 +102,8 @@ class LLMEngine:
                 decode_waiting_seq_ids=decode_waiting_seq_ids,
                 processed_tokens=abs(num_tokens),
                 preempted_seq_ids=tuple(preempted_seq_ids),
+                prefill_tokens=num_tokens if is_prefill else 0,
+                decode_tokens=0 if is_prefill else len(seqs),
             ))
         return outputs, num_tokens
 
@@ -124,7 +128,9 @@ class LLMEngine:
         )
         seqs = prefill_seqs + decode_seqs
 
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+        prefill_tokens = sum(seq.num_scheduled_tokens for seq in prefill_seqs)
+        decode_tokens = len(decode_seqs)
+        num_tokens = prefill_tokens + decode_tokens if is_prefill else -decode_tokens
         selected_seq_ids = tuple(seq.seq_id for seq in seqs) if on_step is not None else ()
         previous_output_counts = [seq.num_completion_tokens for seq in seqs] if on_token is not None else []
         # token_ids = self.model_runner.call("run", seqs, is_prefill)
@@ -149,6 +155,8 @@ class LLMEngine:
                 decode_waiting_seq_ids=decode_waiting_seq_ids,
                 processed_tokens=abs(num_tokens),
                 preempted_seq_ids=tuple(preempted_seq_ids),
+                prefill_tokens=prefill_tokens,
+                decode_tokens=decode_tokens,
             ))
         return outputs, num_tokens
 
